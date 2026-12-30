@@ -1,0 +1,255 @@
+/* jtylerray.com/lander. card.css carries the page, the fields and the
+   buttons; this adds the question screens and the results. */
+
+.lander {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 560px;
+}
+.lander.is-wide {
+  max-width: 680px;
+}
+.lander-screen {
+  animation: lander-in 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes lander-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lander-screen {
+    animation: none;
+  }
+}
+
+/* overflow: hidden (card.css) still leaves a box the browser can scroll by
+   itself when focus moves, which slid a question off the left edge. clip
+   cuts the backdrop the same way and cannot be scrolled. */
+.card-page.lander-root {
+  overflow: clip;
+}
+
+.lander-h1,
+.lander-q {
+  font-family: var(--display);
+  font-weight: 500;
+  color: var(--bone);
+  text-wrap: balance;
+}
+/* focused by script when the screen changes, never by a person */
+.lander-h1:focus,
+.lander-q:focus {
+  outline: none;
+}
+.lander-h1 {
+  font-size: clamp(36px, 9vw, 56px);
+  line-height: 1.04;
+  letter-spacing: -0.032em;
+}
+.lander-h1.is-results {
+  font-size: clamp(32px, 7vw, 44px);
+}
+.lander-q {
+  margin-top: 28px;
+  font-size: clamp(26px, 6.4vw, 34px);
+  line-height: 1.15;
+  letter-spacing: -0.024em;
+}
+.lander-lede {
+  margin: 20px 0 28px;
+  font-size: 18px;
+  line-height: 1.6;
+  color: var(--grey-dim);
+}
+.lander-hint,
+.lander-note,
+.lander-by {
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--grey-dim);
+}
+.lander-hint {
+  margin-top: 10px;
+}
+.lander-note {
+  margin-top: 16px;
+}
+.lander-by {
+  margin-top: 40px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hair);
+}
+
+/* ── the questions ────────────────────────────────────────────────── */
+
+.lander-progress .mono {
+  font-size: 12px;
+  color: var(--grey-dim);
+}
+.lander-bar {
+  margin-top: 10px;
+  height: 3px;
+  border-radius: 9999px;
+  background: rgba(var(--struct), 0.2);
+  overflow: hidden;
+}
+.lander-bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent-text);
+}
+.lander-opts {
+  display: grid;
+  gap: 10px;
+  margin-top: 24px;
+}
+.lander-opt {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  padding: 13px 16px;
+  font: 400 17px/1.35 var(--sans);
+  text-align: left;
+  color: var(--bone);
+  background: var(--raised);
+  border: 1px solid rgba(var(--struct), 0.28);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+.lander-opt[aria-pressed="true"] {
+  border-color: var(--accent-text);
+  background: var(--accent-soft);
+}
+.lander-opt[disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+.lander-box {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 1px solid rgba(var(--struct), 0.7);
+  border-radius: 4px;
+}
+.lander-opt[aria-pressed="true"] .lander-box {
+  border-color: var(--accent-text);
+  background: var(--accent-text);
+  box-shadow: inset 0 0 0 3px var(--raised);
+}
+@media (hover: hover) {
+  .lander-opt:not([disabled]):hover {
+    border-color: rgba(var(--struct), 0.6);
+  }
+  .lander-opt[aria-pressed="true"]:hover {
+    border-color: var(--accent-text);
+  }
+}
+.lander-root :is(button, a, input):focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+.lander-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 24px;
+}
+.lander-back {
+  min-height: 48px;
+  padding: 0 4px 0 0;
+  font: 400 16px/1.4 var(--sans);
+  text-align: left;
+  color: var(--grey-dim);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+/* ── the last step ────────────────────────────────────────────────── */
+
+.lander-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.lander-form .lander-q {
+  margin-top: 8px;
+}
+.lander-form .lander-nav,
+.lander-form .lander-note {
+  margin-top: 0;
+}
+.lander-label {
+  font-size: 15px;
+  color: var(--bone);
+}
+.lander-form .field-i {
+  border: 1px solid rgba(var(--struct), 0.4);
+}
+
+/* ── the results ──────────────────────────────────────────────────── */
+
+.lander section {
+  margin-top: 20px;
+}
+.lander section h2 {
+  font: 500 20px/1.3 var(--sans);
+  letter-spacing: -0.01em;
+  color: var(--bone);
+}
+.lander section h3 {
+  margin-top: 16px;
+  font: 400 14px/1.4 var(--sans);
+  color: var(--grey-mid);
+}
+.lander section p {
+  margin-top: 6px;
+  font-size: 17px;
+  line-height: 1.6;
+  color: var(--grey-dim);
+}
+.lander section .lander-check {
+  color: var(--bone);
+}
+.lander .lander-told {
+  margin-top: 28px;
+  margin-bottom: 32px;
+}
+.lander-told .lander-vis {
+  color: var(--bone);
+}
+.lander-card,
+.lander-end {
+  padding: 24px;
+  background: var(--raised);
+  border: 1px solid rgba(var(--struct), 0.2);
+  border-radius: 8px;
+}
+.lander .lander-proof {
+  margin: 36px 0;
+}
+.lander-end {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.lander-end p {
+  margin: 0 0 6px;
+}
+.lander-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}

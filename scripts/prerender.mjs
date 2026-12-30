@@ -379,6 +379,33 @@ export async function prerender(html, { root = process.cwd(), dist } = {}) {
 }
 
 /** Returns the card's HTML, retitled and with its own copy in it. */
+/** /lander ships from the same index.html, so it needs its own title and share
+ *  preview: this is the link that gets pasted into DMs. */
+export async function prerenderLander(html, { root = process.cwd() } = {}) {
+  assertShape(html, 'the quiz');
+  const { PAGE, INTRO } = await loadModule(root, 'hero-lab/src/lander/model.ts');
+  const title = `${PAGE.title} | J. Tyler Ray`;
+  const tags = `
+    <link rel="canonical" href="${SITE}/lander" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="${esc(PAGE.title)}" />
+    <meta property="og:description" content="${esc(PAGE.description)}" />
+    <meta property="og:url" content="${SITE}/lander" />
+    <meta name="twitter:card" content="summary" />
+${PRERENDER_CSS}
+  `;
+  const main = `<main class="prerender">
+        <h1>${esc(INTRO.title)}</h1>
+        <p class="pre-lede">${esc(INTRO.line)}</p>
+      </main>`;
+  return fill(html, tags, main)
+    .replace(/<title>[\s\S]*?<\/title>/, `<title>${esc(title)}</title>`)
+    .replace(
+      /<meta\s+name="description"[\s\S]*?\/>/,
+      `<meta name="description" content="${esc(PAGE.description)}" />`
+    );
+}
+
 export async function prerenderCard(html, { root = process.cwd() } = {}) {
   assertShape(html, 'the card');
 

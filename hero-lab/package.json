@@ -12,11 +12,13 @@
     "build:apply": "tsc -b && VITE_APPLY=1 vite build",
     "build:research": "tsc -b && VITE_RESEARCH=1 vite build",
     "build:onboarding": "tsc -b && VITE_ONBOARDING=1 vite build",
+    "build:lander": "tsc -b && VITE_LANDER=1 vite build",
     "build:lab": "tsc -b && VITE_LAB=1 vite build",
     "dev:card": "VITE_CARD=1 vite",
     "dev:apply": "VITE_APPLY=1 vite",
     "dev:research": "VITE_RESEARCH=1 vite",
-    "dev:onboarding": "VITE_ONBOARDING=1 vite"
+    "dev:onboarding": "VITE_ONBOARDING=1 vite",
+    "dev:lander": "VITE_LANDER=1 vite"
   },
   "dependencies": {
     "framer-motion": "^13.1.0",
