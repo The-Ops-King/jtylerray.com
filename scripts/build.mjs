@@ -1,6 +1,6 @@
 import { cp, rm, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { prerender, prerenderCard } from './prerender.mjs';
+import { prerender, prerenderCard, prerenderLander } from './prerender.mjs';
 
 /**
  * Assemble the site.
@@ -36,6 +36,9 @@ await writeFile(index, await prerender(await readFile(index, 'utf8'), { root, di
    index.html, so it arrives carrying the page's title until this fixes it */
 const card = resolve(dist, 'card/index.html');
 await writeFile(card, await prerenderCard(await readFile(card, 'utf8'), { root }));
+
+const lander = resolve(dist, 'lander/index.html');
+await writeFile(lander, await prerenderLander(await readFile(lander, 'utf8'), { root }));
 
 console.log('[build] public/ -> dist/, new-home -> dist/index.html');
 console.log('[build] copy written into dist/index.html and dist/card/index.html');

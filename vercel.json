@@ -65,6 +65,8 @@
     { "source": "/research/", "destination": "/research/index.html" },
     { "source": "/client-onboarding", "destination": "/client-onboarding/index.html" },
     { "source": "/client-onboarding/", "destination": "/client-onboarding/index.html" },
+    { "source": "/lander", "destination": "/lander/index.html" },
+    { "source": "/lander/", "destination": "/lander/index.html" },
     { "source": "/v/:slug", "destination": "https://yoom.jtylerray.com/v/:slug" },
     { "source": "/v/:slug/:path*", "destination": "https://yoom.jtylerray.com/v/:slug/:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
