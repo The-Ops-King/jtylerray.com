@@ -51,6 +51,10 @@ export const CONTACT = {
   note: "I'll email you a copy of your results and may follow up about them.",
 };
 
+/** for someone who opens a link and never took the quiz */
+export const SHARED =
+  "Someone answered seven questions about their sales team and shared the results with you. I'm J. Tyler Ray. I work in sales ops and wrote these notes.";
+
 export const BOOKING_URL = "https://30cal.jtylerray.com";
 export const MAX_PROBLEMS = 3;
 export const NONE = "none";
@@ -73,7 +77,7 @@ export const PROBLEMS: Problem[] = [
   {
     id: "trust-reporting",
     label: "We can't trust the numbers in the reports",
-    why: "The calendar, the CRM and the payment processor each count differently, and nobody has reconciled them.",
+    why: "The calendar, the CRM and the payment processor each count differently, and they rarely get reconciled.",
     check: "Compare last week's booked calls in the calendar and in the CRM. Trace every one that doesn't match.",
   },
   {
@@ -103,7 +107,7 @@ export const PROBLEMS: Problem[] = [
   {
     id: "speed-to-lead",
     label: "It takes too long to contact new leads",
-    why: "Nobody measures the gap between the lead coming in and the first call.",
+    why: "The gap between the lead coming in and the first call usually isn't measured.",
     check: "Take your ten newest leads. Write down the minutes to first contact.",
   },
 ];
@@ -134,7 +138,7 @@ export const QUESTIONS: Question[] = [
     key: "team",
     title: "How many setters and closers are on the team?",
     options: [
-      { id: "1", label: "Just me" },
+      { id: "1", label: "1" },
       { id: "2", label: "2" },
       { id: "3-5", label: "3 to 5" },
       { id: "6-15", label: "6 to 15" },
@@ -158,7 +162,7 @@ export const QUESTIONS: Question[] = [
     options: [
       { id: "ghl", label: "GoHighLevel" },
       { id: "hubspot", label: "HubSpot" },
-      { id: "close", label: "Close" },
+      { id: "close", label: "Close CRM" },
       { id: "other", label: "Another CRM" },
       { id: "none", label: "Spreadsheets, or nowhere" },
     ],
@@ -189,7 +193,7 @@ const VISIBILITY: Record<string, string> = {
   "crm-ask": "You already double check the CRM, so you don't fully trust it yet.",
   ask: "Your reporting is whatever the rep remembers. That holds up until the team gets busy.",
   eod: "You're relying on a report the rep fills out later. Check how many of yesterday's calls never made it in.",
-  never: "Some of your calls end and nobody but the rep knows how they went. That's the first thing I'd fix.",
+  never: "Some of your calls end and nobody but the rep knows how they went. That's worth fixing early.",
   self: "You were on the call, so you know. Check whether anyone else could find out without asking you.",
 };
 
@@ -275,16 +279,18 @@ export type Results = {
   proof: string;
 };
 
+const noCrm = (s: string) => s.replace(/the CRM/g, "the spreadsheet");
+
 export function resultsOf(a: Answers, shared = false): Results {
   const problems = a.problems
     .map((id) => PROBLEMS.find((p) => p.id === id))
-    .filter((p): p is Problem => Boolean(p));
+    .filter((p): p is Problem => Boolean(p))
+    /* no CRM, so don't send them to look in one */
+    .map((p) => (a.crm === "none" ? { ...p, why: noCrm(p.why), check: noCrm(p.check) } : p));
 
   const team =
     a.team === "1"
-      ? shared
-        ? `One person sells ${OFFER[a.offer]}.`
-        : `You sell ${OFFER[a.offer]} on your own.`
+      ? `One person sells ${OFFER[a.offer]}.`
       : shared
         ? `This is ${TEAM[a.team]} selling ${OFFER[a.offer]}.`
         : `${DECIDES.includes(a.role) ? "You run" : "You're on"} ${TEAM[a.team]} selling ${OFFER[a.offer]}.`;

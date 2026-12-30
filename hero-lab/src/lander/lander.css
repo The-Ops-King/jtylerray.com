@@ -38,6 +38,10 @@
   font-weight: 500;
   color: var(--bone);
   text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.lander-root .card-foot {
+  flex-wrap: wrap;
 }
 /* focused by script when the screen changes, never by a person */
 .lander-h1:focus,
@@ -252,4 +256,20 @@
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+
+/* the list is taller than a phone, so Next stays in reach */
+.lander-nav.is-pinned {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding-block: 12px max(12px, env(safe-area-inset-bottom, 0px));
+  background: var(--ink);
+  border-top: 1px solid var(--hair);
+}
+.lander-count {
+  margin-left: auto;
+  margin-right: 16px;
+  font-size: 15px;
+  color: var(--grey-dim);
 }

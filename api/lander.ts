@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { createHash } from 'node:crypto';
 import { Resend } from 'resend';
 import {
   BOOKING_URL,
@@ -18,8 +19,9 @@ import {
  * POST /api/lander: the quiz at jtylerray.com/lander.
  *
  *   1. Puts the person on the Leads board in Qotion. Same email, same row: a
- *      second go updates Fit and adds the new answers to the page, and leaves
- *      Stage, Source and Next step alone because those are Tyler's by then.
+ *      second go updates Fit and adds the new answers to the page. Stage is
+ *      never touched, and Next step and Problem only change while they still
+ *      say what the quiz wrote.
  *   2. Emails Tyler the answers. If step 1 failed, the email says so and why,
  *      so a lead is never lost quietly.
  *   3. Emails the person their results.
@@ -31,7 +33,15 @@ import {
  * read_write), RESEND_API_KEY, ONBOARDING_FROM (the jtylerray.com sender),
  * NOTIFY_EMAIL, and the Redis pair for the limits. Without Redis the form
  * still works and the limits are off.
+ *
+ * Sending the same answers twice (a double tap, a retry after a dropped
+ * connection) is safe without any lock here: Qotion and Resend both take a key
+ * and ignore a repeat of it. A lock taken before the work could tell someone
+ * "sent" when nothing was.
  */
+
+/** the slow case is Redis, three Qotion calls and an email all near their limits */
+export const config = { maxDuration: 60 };
 
 const FROM = process.env.ONBOARDING_FROM || process.env.RESEND_FROM || 'J. Tyler Ray <onboarding@resend.dev>';
 const TO = process.env.NOTIFY_EMAIL || 'jt@jtylerray.com';
@@ -54,7 +64,7 @@ const NEXT_STEP: Record<Fit, string> = {
 const PER_IP_HOUR = 10;
 const PER_EMAIL_DAY = 5;
 
-/* ── redis: double sends and abuse ─────────────────────────────────── */
+/* ── redis: abuse limits ─────────────────────────────────── */
 
 const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -67,7 +77,7 @@ async function redis<T>(...cmd: (string | number)[]): Promise<T | null> {
       method: 'POST',
       headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(cmd),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2000),
     });
     return r.ok ? ((await r.json()) as { result: T }).result : null;
   } catch (err) {
@@ -77,8 +87,9 @@ async function redis<T>(...cmd: (string | number)[]): Promise<T | null> {
 }
 
 async function over(key: string, max: number, seconds: number): Promise<boolean> {
+  // the expiry goes on first, so a count can never be left behind for good
+  await redis('SET', key, 0, 'EX', seconds, 'NX');
   const n = await redis<number>('INCR', key);
-  if (n === 1) await redis('EXPIRE', key, seconds);
   return n !== null && n > max;
 }
 
@@ -95,7 +106,7 @@ async function qotion<T>(tool: string, args: unknown): Promise<T> {
       Accept: 'application/json, text/event-stream',
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: args } }),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(6000),
   });
   const raw = await r.text();
   if (!r.ok) throw new Error(`Qotion answered ${r.status}: ${raw.slice(0, 200)}`);
@@ -110,7 +121,7 @@ async function qotion<T>(tool: string, args: unknown): Promise<T> {
   return body.result.structuredContent ?? (JSON.parse(text) as T);
 }
 
-type Lead = { id: string; name: string; email: string; source: string; answers: Answers; fit: Fit };
+type Lead = { key: string; name: string; email: string; source: string; answers: Answers; fit: Fit };
 
 function answerRows(l: Lead): [string, string][] {
   return QUESTIONS.map((q) => {
@@ -119,6 +130,15 @@ function answerRows(l: Lead): [string, string][] {
   });
 }
 
+const problemsOf = (a: Answers) =>
+  a.problems
+    .filter((id) => id !== NONE)
+    .map((id) => labelOf('problems', id))
+    .join('. ');
+
+/** true when nobody has touched the field: it's empty or holds the quiz's own words */
+const untouched = (v: unknown, ours: string[]) => !v || ours.includes(String(v));
+
 /** returns the row's link */
 async function putOnBoard(l: Lead): Promise<string> {
   const day = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'America/Phoenix' }).format(new Date());
@@ -126,13 +146,10 @@ async function putOnBoard(l: Lead): Promise<string> {
     `## Quiz answers, ${day}`,
     ...answerRows(l).map(([q, a]) => `- **${q}** ${a}`),
     ...(l.source ? [`- **Came from** ${l.source}`] : []),
-    `- [Their results page](${SITE}/lander?a=${toParam(l.answers)})`,
+    `- [Their results page](${resultsLink(l)})`,
   ].join('\n');
 
-  const problems = l.answers.problems
-    .filter((id) => id !== NONE)
-    .map((id) => labelOf('problems', id))
-    .join('. ');
+  const problems = problemsOf(l.answers);
 
   const found = await qotion<{ rows: { id: string; url: string; properties?: Record<string, unknown> }[] }>('query_database', {
     database_id: LEADS_DB,
@@ -142,10 +159,23 @@ async function putOnBoard(l: Lead): Promise<string> {
 
   const row = found.rows[0];
   if (row) {
+    const page = await qotion<{ markdown?: string }>('fetch', { id: row.id });
+    // the last thing on the page is this very send: a retry, so leave it be
+    const md = page.markdown ?? '';
+    const last = md.slice(md.lastIndexOf('?a=') + 3);
+    if (md.includes(content.split('\n')[0]) && last.startsWith(toParam(l.answers))) return row.url;
+    const was = row.properties ?? {};
+    const labels = QUESTIONS.find((q) => q.key === 'problems')!.options.map((o) => o.label);
+    const oldProblem = String(was.Problem ?? '');
     await qotion('update_page', {
       page_id: row.id,
-      // Problem is only filled in when it's empty: Tyler may have written there
-      properties: { Fit: FIT_LABEL[l.fit], ...(problems && !row.properties?.Problem ? { Problem: problems } : {}) },
+      properties: {
+        Fit: FIT_LABEL[l.fit],
+        ...(untouched(was['Next step'], Object.values(NEXT_STEP)) && was.Stage === 'New'
+          ? { 'Next step': NEXT_STEP[l.fit] }
+          : {}),
+        ...(problems && oldProblem.split('. ').every((p) => untouched(p, labels)) ? { Problem: problems } : {}),
+      },
       content: { mode: 'append', markdown: content },
     });
     return row.url;
@@ -156,7 +186,7 @@ async function putOnBoard(l: Lead): Promise<string> {
     pages: [
       {
         title: l.name,
-        idempotency_key: `lander-${l.id}`,
+        idempotency_key: `lander-${l.key}`,
         properties: {
           Stage: 'New',
           Source: 'Quiz',
@@ -171,6 +201,12 @@ async function putOnBoard(l: Lead): Promise<string> {
     ],
   });
   return made.pages[0]?.url ?? '';
+}
+
+/** `me` shows it the way the person saw it, role and all. The plain link is the
+ *  one to pass around. */
+function resultsLink(l: Lead) {
+  return `${SITE}/lander?a=${toParam(l.answers)}&me=1`;
 }
 
 /* ── the emails ────────────────────────────────────────────────────── */
@@ -209,7 +245,7 @@ const mailName = (s: string) => s.replace(/[^\p{L}\p{M}' -]/gu, '').trim().slice
 
 function resultsMail(l: Lead): string {
   const r = resultsOf(l.answers);
-  const link = `${SITE}/lander?a=${toParam(l.answers)}`;
+  const plain = `${SITE}/lander?a=${toParam(l.answers)}`;
   const hi = mailName(l.name);
   return wrap(
     `<p>${hi ? `Hey ${esc(hi)},` : 'Hey,'}</p><p>Here's a copy of your results.</p>` +
@@ -225,16 +261,26 @@ function resultsMail(l: Lead): string {
       (l.fit === 'book'
         ? `<p style="margin-top:24px">${esc(ENDINGS.book.line)}<br><a href="${BOOKING_URL}">Book 30 minutes</a></p>`
         : '') +
-      `<p><a href="${link}">Open your results page</a></p>` +
+      (l.fit === 'share'
+        ? `<p style="margin-top:24px">${esc(ENDINGS.share.title)} This link leaves out your name and email:<br>` +
+          `<a href="${esc(plain)}">${esc(plain)}</a></p>`
+        : '') +
+      `<p><a href="${esc(resultsLink(l))}">Open your results page</a></p>` +
       `<p>J. Tyler Ray</p>` +
       `<p style="font-size:13px;color:#6b665f">You got this because this address was entered at jtylerray.com/lander. If you don't want to hear from me again, reply and say so.</p>`
   );
 }
 
-async function send(mail: { to: string; subject: string; html: string; replyTo: string }): Promise<string> {
+async function send(
+  key: string,
+  mail: { to: string; subject: string; html: string; replyTo: string }
+): Promise<string> {
   if (!process.env.RESEND_API_KEY) return 'RESEND_API_KEY is not set';
   try {
-    const { error } = await new Resend(process.env.RESEND_API_KEY).emails.send({ from: FROM, ...mail });
+    const { error } = await Promise.race([
+      new Resend(process.env.RESEND_API_KEY).emails.send({ from: FROM, ...mail }, { idempotencyKey: key }),
+      new Promise<never>((_, no) => setTimeout(() => no(new Error('Resend took too long')), 10000)),
+    ]);
     return error ? error.message : '';
   } catch (err) {
     return String(err);
@@ -257,7 +303,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   // the honeypot answers 200 so a bot has nothing to tune against
-  if (oneLine(body.company, 200)) return res.status(200).json({ ok: true });
+  if (oneLine(body.trap, 200)) {
+    console.warn('[lander] trap field was filled in, dropped');
+    return res.status(200).json({ ok: true });
+  }
 
   const answers = readAnswers(body.answers);
   const name = oneLine(body.firstName, 60);
@@ -267,12 +316,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ ok: false, error: 'Some answers are missing. Go back and check them.' });
   }
   if (!name) return res.status(400).json({ ok: false, error: 'Add your first name.' });
-  if (!/^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>".]+$/.test(email)) {
+  if (!/^[^@\s<>"]+@[^@\s<>".]+(\.[^@\s<>".]+)+$/.test(email)) {
     return res.status(400).json({ ok: false, error: 'That email address looks wrong. Check it and try again.' });
   }
 
   const lead: Lead = {
-    id,
+    key: createHash('sha256').update(`${id} ${email} ${name} ${toParam(answers)}`).digest('hex').slice(0, 40),
     name,
     email,
     source: oneLine(body.source, 60).replace(/[^\w .-]/g, ''),
@@ -286,14 +335,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     over(`lander:email:${email}`, PER_EMAIL_DAY, 86400),
   ]);
   if (ipOver || emailOver) {
-    return res.status(429).json({ ok: false, error: 'That\'s a lot of tries. Wait an hour and send it again.' });
-  }
-
-  // the same answers from the same person, sent twice by a flaky connection.
-  // Changed answers or a corrected address make a new key and go through.
-  const lock = `lander:sent:${id}:${email}:${toParam(answers)}`;
-  if ((await redis<string>('SET', lock, '1', 'EX', 86400, 'NX')) === null && (await redis<string>('GET', lock)) === '1') {
-    return res.status(200).json({ ok: true });
+    console.warn('[lander] over the limit', ipOver ? 'ip' : 'email');
+    return res.status(429).json({
+      ok: false,
+      error: ipOver
+        ? "That's a lot of tries. Wait an hour and send it again."
+        : 'That address has been sent several copies today. Check your inbox and spam folder.',
+    });
   }
 
   let boardUrl = '';
@@ -306,20 +354,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const [tylerError, copyError] = await Promise.all([
-    send({
+    // the key carries the outcome: a retry that did reach the board is news
+    send(`lander-tyler-${boardError ? 'missed' : 'saved'}-${lead.key}`, {
       to: TO,
       replyTo: email,
       subject: `Quiz: ${name}, ${FIT_LABEL[lead.fit].toLowerCase()}${boardError ? ' (not on your board)' : ''}`,
       html: tylerMail(lead, boardUrl, boardError),
     }),
-    send({ to: email, replyTo: TO, subject: 'Your sales team results', html: resultsMail(lead) }),
+    send(`lander-copy-${lead.key}`, { to: email, replyTo: TO, subject: 'Your sales team results', html: resultsMail(lead) }),
   ]);
   if (tylerError) console.error('[lander] mail to Tyler', tylerError);
   if (copyError) console.error('[lander] mail to visitor', copyError);
 
   if (boardError && tylerError) {
-    await redis('DEL', lock);
     return res.status(502).json({ ok: false, error: 'That didn\'t send. Try again in a minute.' });
   }
-  return res.status(200).json({ ok: true });
+  return res.status(200).json({ ok: true, copied: !copyError });
 }
