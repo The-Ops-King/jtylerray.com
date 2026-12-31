@@ -326,3 +326,20 @@ horizontal scroll at 390px.
   and send. SPF/MX records exist, and a production test returned
   email:true. Client emails reply to jt@jtylerray.com, because NOTIFY_EMAIL
   is unset and the code falls back to it.
+
+## 2026-12-31: /client-onboarding moved from Redis to Qotion
+
+The free Upstash database was archived for inactivity in December, so every
+onboarding link and the start form failed. Tyler chose to move the record to
+Qotion rather than bring Redis back.
+
+- Two databases on the "Leads and clients" page. "Onboarding" is the one to
+  read: a row per client, with each send added to the page. "Onboarding link
+  data (leave alone)" holds the saved record the links load from.
+- `api/_qotion.ts` is the client for it. Needs QOTION_API_TOKEN (Business
+  workspace, read and write) in Vercel, Production and Preview.
+- KV_REST_API_* and UPSTASH_* are no longer read by onboarding.
+- Limits: 20 new onboardings an hour in all, 3 to one email, counted from the
+  Onboarding rows. The per-IP limit is only in each server's memory.
+- The page saves to the browser on every edit and to the server at most every
+  8 seconds, because Qotion allows 120 calls a minute.

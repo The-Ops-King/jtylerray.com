@@ -40,10 +40,10 @@ import "./onboarding.css";
  * Two screens. Without ?c= it is the start form, which creates a record and
  * sends the client their private link. With ?c=<id> it is their checklist.
  *
- * The record lives server-side (api/onboarding.ts, Upstash Redis), so the
+ * The record lives server-side (api/onboarding.ts, kept in Qotion), so the
  * client can start on a phone and finish on a laptop. A copy is kept in
  * localStorage too: a save that fails (offline, function down) is not lost,
- * and it is pushed again the next time the page loads.
+ * and it is pushed again while the page is open and the next time it loads.
  *
  * Drawn in the card's language, like /apply: card.css for structure, apply.css
  * for the lifted contrast, onboarding.css for what only this page has.
@@ -51,6 +51,12 @@ import "./onboarding.css";
 
 const ENDPOINT = "/api/onboarding";
 const LAST_KEY = "onb:last";
+/* Every edit goes to localStorage at once. The server copy follows a moment
+   after they stop typing, and no more often than SAVE_GAP: each save is two or
+   three calls to Qotion, which allows 120 a minute across everyone. */
+const SAVE_AFTER = 1000;
+const SAVE_GAP = 8000;
+const RETRY_AFTER = 15000;
 const localKey = (id: string) => `onb:${id}`;
 
 type Local = { answers: Answers; updatedAt: string; dirty: boolean };
@@ -79,13 +85,23 @@ function readLast(): string | null {
   }
 }
 
+class CallError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function call<T>(init: RequestInit & { query?: string }): Promise<T> {
   const res = await fetch(ENDPOINT + (init.query ?? ""), {
     ...init,
     headers: { "Content-Type": "application/json" },
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.ok === false) throw new Error(body.error || `Request failed (${res.status})`);
+  if (!res.ok || body.ok === false) {
+    throw new CallError(body.error || `Request failed (${res.status})`, res.status);
+  }
   return body as T;
 }
 
@@ -274,9 +290,14 @@ function Checklist({ id }: { id: string }) {
   const [record, setRecord] = useState<OnboardingRecord | null>(null);
   const [answers, setAnswers] = useState<Answers>(emptyAnswers);
   const [loadError, setLoadError] = useState("");
+  /* the link is fine but the server isn't: worth another try, not a new start */
+  const [canRetry, setCanRetry] = useState(false);
+  const [tries, setTries] = useState(0);
   const [save, setSave] = useState<Save>("saved");
   const timer = useRef<number | undefined>(undefined);
   const latest = useRef(answers);
+  const inFlight = useRef<Promise<void> | null>(null);
+  const lastSave = useRef(0);
 
   /* load: the server's record, unless this browser holds newer edits that
      never reached it */
@@ -292,25 +313,33 @@ function Checklist({ id }: { id: string }) {
         setAnswers(a);
         latest.current = a;
         writeLocal(id, { answers: a, updatedAt: record.updatedAt, dirty: !!useLocal });
-        if (useLocal) push(a);
+        if (useLocal) push();
       })
-      .catch((err) => live && setLoadError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (!live) return;
+        setCanRetry(!(err instanceof CallError && err.status < 500));
+        setLoadError(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       live = false;
     };
     // push is stable for a given id
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  }, [id, tries]);
 
-  const push = useCallback(
-    async (a: Answers, keepalive = false) => {
-      setSave("saving");
+  /** One save at a time, so an older one can't land on top of a newer one. */
+  const push = useCallback(async () => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    while (inFlight.current) await inFlight.current;
+    const a = latest.current;
+    setSave("saving");
+    lastSave.current = Date.now();
+    inFlight.current = (async () => {
       try {
         const { updatedAt } = await call<{ updatedAt: string }>({
           method: "PUT",
           body: JSON.stringify({ id, answers: a, summary: summarize(a) }),
-          // lets the save finish after the tab is closed or backgrounded
-          keepalive,
         });
         // a newer edit may have landed while this was in flight
         if (latest.current === a) {
@@ -319,48 +348,83 @@ function Checklist({ id }: { id: string }) {
         }
       } catch {
         setSave("offline");
+        if (timer.current === undefined) timer.current = window.setTimeout(push, RETRY_AFTER);
+      } finally {
+        inFlight.current = null;
       }
-    },
-    [id]
-  );
+    })();
+    await inFlight.current;
+  }, [id]);
 
   const update = useCallback(
     (fn: (a: Answers) => Answers) => {
-      setAnswers((prev) => {
-        const next = fn(prev);
-        latest.current = next;
-        writeLocal(id, { answers: next, updatedAt: new Date().toISOString(), dirty: true });
-        window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => {
-          timer.current = undefined;
-          push(next);
-        }, 700);
-        return next;
-      });
+      const next = fn(latest.current);
+      latest.current = next;
+      setAnswers(next);
+      writeLocal(id, { answers: next, updatedAt: new Date().toISOString(), dirty: true });
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(
+        push,
+        Math.max(SAVE_AFTER, lastSave.current + SAVE_GAP - Date.now())
+      );
       setSave("saving");
     },
     [id, push]
   );
 
-  /* An edit typed in the last 700ms would be lost if the tab closed before
-     the debounce fired, so a pending save is sent the moment the page is
-     hidden. A save that failed offline is retried when the network returns. */
+  /** Send: the autosave stands down first, or it could land after and undo it. */
+  const submit = useCallback(
+    async (summary: Item[]) => {
+      window.clearTimeout(timer.current);
+      timer.current = undefined;
+      while (inFlight.current) await inFlight.current;
+      window.clearTimeout(timer.current);
+      timer.current = undefined;
+      const a = latest.current;
+      try {
+        const { submittedAt } = await call<{ submittedAt: string }>({
+          method: "POST",
+          body: JSON.stringify({ action: "submit", id, answers: a, summary }),
+        });
+        if (latest.current === a) {
+          writeLocal(id, { answers: a, updatedAt: submittedAt, dirty: false });
+          setSave("saved");
+        }
+        setRecord((r) => r && { ...r, submittedAt });
+      } catch (err) {
+        if (readLocal(id)?.dirty && timer.current === undefined) {
+          timer.current = window.setTimeout(push, RETRY_AFTER);
+        }
+        throw err;
+      }
+    },
+    [id, push]
+  );
+
+  /* An edit still waiting its turn would be lost to other devices if the tab
+     closed now, so it is sent the moment the page is hidden. This one goes
+     beside the queue and keepalive lets it outlive the page. It doesn't mark
+     anything saved: if the page is still here, the normal save follows. */
   useEffect(() => {
     const flush = () => {
       if (timer.current === undefined) return;
-      window.clearTimeout(timer.current);
-      timer.current = undefined;
-      push(latest.current, true);
+      const a = latest.current;
+      call({
+        method: "PUT",
+        body: JSON.stringify({ id, answers: a, summary: summarize(a) }),
+        keepalive: true,
+      }).catch(() => {
+        /* the copy in localStorage is still marked unsaved */
+      });
     };
     const onHide = () => document.visibilityState === "hidden" && flush();
-    const onOnline = () => readLocal(id)?.dirty && push(latest.current);
+    const onOnline = () => readLocal(id)?.dirty && push();
     document.addEventListener("visibilitychange", onHide);
-    window.addEventListener("pagehide", flush);
     window.addEventListener("online", onOnline);
     return () => {
       document.removeEventListener("visibilitychange", onHide);
-      window.removeEventListener("pagehide", flush);
       window.removeEventListener("online", onOnline);
+      window.clearTimeout(timer.current);
     };
   }, [id, push]);
 
@@ -371,13 +435,30 @@ function Checklist({ id }: { id: string }) {
           <p className="mono card-eyebrow">Client onboarding</p>
           <h1 className="card-name">That link didn't load.</h1>
           <p className="apply-lede">
-            {loadError}. Check the link in your email, or text me and I'll sort it out.
+            {loadError}.{" "}
+            {canRetry
+              ? "Your answers are safe. Give it a minute and try again, or text me."
+              : "Check the link in your email, or text me and I'll sort it out."}
           </p>
         </header>
+        {canRetry && (
+          <button
+            type="button"
+            className="btn btn-fill onb-resume"
+            onClick={() => {
+              setLoadError("");
+              setTries((n) => n + 1);
+            }}
+          >
+            Try again
+          </button>
+        )}
         <Contact />
-        <a className="btn btn-ghost onb-resume" href={location.pathname}>
-          Start new onboarding
-        </a>
+        {!canRetry && (
+          <a className="btn btn-ghost onb-resume" href={location.pathname}>
+            Start new onboarding
+          </a>
+        )}
       </>
     );
   }
@@ -397,7 +478,7 @@ function Checklist({ id }: { id: string }) {
       answers={answers}
       update={update}
       save={save}
-      onSubmitted={(submittedAt) => setRecord({ ...record, submittedAt })}
+      submit={submit}
     />
   );
 }
@@ -451,13 +532,13 @@ function ChecklistBody({
   answers,
   update,
   save,
-  onSubmitted,
+  submit,
 }: {
   record: OnboardingRecord;
   answers: Answers;
   update: Update;
   save: Save;
-  onSubmitted: (submittedAt: string) => void;
+  submit: (summary: Item[]) => Promise<void>;
 }) {
   const { client } = record;
   const invite = inviteAddress(answers, client);
@@ -593,11 +674,10 @@ function ChecklistBody({
           <AccessList items={items} />
           <Submit
             record={record}
-            answers={answers}
             items={items}
             blockers={blockers}
             onJump={goTo}
-            onSubmitted={onSubmitted}
+            submit={submit}
           />
         </>
       )}
@@ -1019,18 +1099,16 @@ function AccessList({ items }: { items: Item[] }) {
 
 function Submit({
   record,
-  answers,
   items,
   blockers,
   onJump,
-  onSubmitted,
+  submit,
 }: {
   record: OnboardingRecord;
-  answers: Answers;
   items: Item[];
   blockers: Blocker[];
   onJump: (b: Blocker) => void;
-  onSubmitted: (at: string) => void;
+  submit: (summary: Item[]) => Promise<void>;
 }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1041,17 +1119,8 @@ function Submit({
     setBusy(true);
     setError("");
     try {
-      const { submittedAt } = await call<{ submittedAt: string }>({
-        method: "POST",
-        body: JSON.stringify({
-          action: "submit",
-          id: record.id,
-          answers,
-          summary: items,
-        }),
-      });
+      await submit(items);
       setConfirm(false);
-      onSubmitted(submittedAt);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

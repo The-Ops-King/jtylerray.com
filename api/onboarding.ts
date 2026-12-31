@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { randomBytes } from 'node:crypto';
 import { Resend } from 'resend';
+import { ipOf, qotion, tooMany, type Row } from './_qotion.js';
 
 /**
  * /api/onboarding — the record behind jtylerray.com/client-onboarding.
@@ -13,12 +14,14 @@ import { Resend } from 'resend';
  *        → marks it sent and mails Tyler the access list, red items first
  *
  * WHERE THINGS LIVE
- *  - Upstash Redis is the record (one JSON value per client, key onb:<id>).
- *    Added through Vercel → Storage → Upstash for Redis, which sets
- *    KV_REST_API_URL / KV_REST_API_TOKEN (or UPSTASH_REDIS_REST_URL / _TOKEN;
- *    either pair works). Without it nothing can be saved, so every call says
- *    so plainly rather than pretending.
- *  - The Google Sheet is Tyler's view: one row per client, upserted by id on
+ *  - Qotion is the record, in two databases on the "Leads and clients" page.
+ *    "Onboarding" is the one Tyler reads: a row per client, updated while they
+ *    work, with the full answers added to the page on every send.
+ *    "Onboarding link data" is the one this function reads: the saved record
+ *    as JSON, found by the link's id. They are separate so nothing Tyler types
+ *    or tidies in the first can break a client's link. QOTION_API_TOKEN;
+ *    without it nothing can be saved, and every call fails.
+ *  - The Google Sheet, if set up, is a second view: one row per client, upserted by id on
  *    start, on submit, and at most every five minutes while they work.
  *    ONBOARDING_SHEET_WEBHOOK_URL, script in Resources/onboarding-sheet.gs.
  *  - Resend sends the emails (RESEND_API_KEY, ONBOARDING_FROM or RESEND_FROM,
@@ -46,7 +49,10 @@ const TO = process.env.NOTIFY_EMAIL || 'jt@jtylerray.com';
 const PHONE = '+1 480-516-3213';
 
 const MAX_BODY = 64 * 1024;
-const STARTS_PER_HOUR = 10;
+/** new onboardings an hour: from one address, to one email, and in all */
+const PER_IP = 10;
+const PER_EMAIL = 3;
+const PER_HOUR = 20;
 const SHEET_EVERY_MS = 5 * 60 * 1000;
 
 type Flag = 'green' | 'red' | 'amber' | 'todo';
@@ -76,32 +82,157 @@ type OnboardingRecord = {
   updatedAt: string;
   submittedAt?: string;
   sheetSyncedAt?: string;
+  /** what the Onboarding row last said, so an autosave only writes it on a change */
+  shown?: string;
 };
+/** a record and the Qotion row it was read from */
+type Saved = { row: string; rec: OnboardingRecord };
 
-/* ── redis ───────────────────────────────────────────────────────────── */
+/* ── qotion ──────────────────────────────────────────────────────────── */
 
-const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const BOARD_DB = '01a2cc87-57ac-77a8-a4c2-03e917d05cba';
+const DATA_DB = '01a2cc88-003d-70a0-9ab8-45a4ceb51a71';
 
-async function redis<T = unknown>(...cmd: (string | number)[]): Promise<T> {
-  if (!REDIS_URL || !REDIS_TOKEN) throw new Error('Storage is not set up yet');
-  const r = await fetch(REDIS_URL, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(cmd),
+/** a Qotion text field holds 10,000 characters, so a record is spread over these */
+const PARTS = ['Saved 1', 'Saved 2', 'Saved 3', 'Saved 4', 'Saved 5', 'Saved 6', 'Saved 7'];
+const PART_MAX = 10_000;
+
+/** thrown for things the client should be told; anything else is ours to log */
+class Told extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+/** submittedAt is left out: it has its own field, so an autosave that was
+ *  already under way when they hit Send can't write over it */
+function toParts(rec: OnboardingRecord): Record<string, string | null> {
+  const { submittedAt: _s, ...rest } = rec;
+  const json = JSON.stringify({ ...rest, summary: [] });
+  const out: Record<string, string | null> = {};
+  let at = 0;
+  for (const name of PARTS) {
+    let end = Math.min(at + PART_MAX, json.length);
+    // don't cut an emoji in half
+    if (end < json.length && /[\uD800-\uDBFF]/.test(json[end - 1])) end--;
+    out[name] = json.slice(at, end) || null;
+    at = end;
+  }
+  if (at < json.length) throw new Told(413, "That's more text than this form can hold. Shorten a long answer");
+  return out;
+}
+
+async function load(id: string): Promise<Saved | null> {
+  const { rows } = await qotion<{ rows: Row[] }>('query_database', {
+    database_id: DATA_DB,
+    limit: 5,
+    filter: { operator: 'and', filters: [{ property: 'Link key', operator: 'string_is', value: id }] },
   });
-  const body = (await r.json().catch(() => ({}))) as { result?: T; error?: string };
-  if (!r.ok || body.error) throw new Error(`Storage error: ${body.error || r.status}`);
-  return body.result as T;
+  // Qotion's match ignores upper and lower case; the id does not
+  const row = rows.find((x) => x.properties['Link key'] === id);
+  if (!row) return null;
+  const rec = JSON.parse(PARTS.map((n) => row.properties[n] ?? '').join('')) as OnboardingRecord;
+  const sent = row.properties['Sent on'];
+  return { row: row.id, rec: { ...rec, id, submittedAt: typeof sent === 'string' ? sent : undefined } };
 }
 
-const key = (id: string) => `onb:${id}`;
+const create = (rec: OnboardingRecord) =>
+  qotion('create_pages', {
+    parent: { database_id: DATA_DB },
+    pages: [
+      {
+        title: rec.client.company,
+        idempotency_key: `onb-data-${rec.id}`,
+        properties: { 'Link key': rec.id, ...toParts(rec) },
+      },
+    ],
+  });
 
-async function load(id: string): Promise<OnboardingRecord | null> {
-  const raw = await redis<string | null>('GET', key(id));
-  return raw ? (JSON.parse(raw) as OnboardingRecord) : null;
+const store = ({ row, rec }: Saved, sent?: string) =>
+  qotion('update_page', {
+    page_id: row,
+    properties: { ...toParts(rec), ...(sent ? { 'Sent on': sent } : {}) },
+  });
+
+/* the row Tyler reads */
+
+function boardProps(rec: OnboardingRecord): Record<string, string | null> {
+  const p = payload(rec, '', '');
+  return { Progress: p.progress || null, 'Still needs access': reds(rec).map((i) => i.tool).join(', ') || null };
 }
-const store = (rec: OnboardingRecord) => redis('SET', key(rec.id), JSON.stringify(rec));
+
+/** The key makes this safe to repeat: the second call returns the first row. */
+async function boardRow(rec: OnboardingRecord, link: string): Promise<{ id: string; url: string }> {
+  const c = rec.client;
+  const made = await qotion<{ pages: { id: string; url: string }[] }>('create_pages', {
+    parent: { database_id: BOARD_DB },
+    pages: [
+      {
+        title: c.company,
+        idempotency_key: `onb-board-${rec.id}`,
+        properties: {
+          Status: 'In progress',
+          Contact: fullName(c),
+          Email: c.email,
+          Phone: c.phone,
+          Website: c.website,
+          'Their checklist': link,
+        },
+      },
+    ],
+  });
+  return made.pages[0];
+}
+
+/** Text a client typed, made safe to put in a page: it shows as they typed it
+ *  and can't turn into a heading, a link or an image. These are the characters
+ *  Qotion's Markdown reader unescapes; a backslash before any other stays, or inside a web address. */
+const plain = (s: string) =>
+  s
+    .split(/\r?\n/)
+    .map((l) =>
+      l.trim().replace(/(https?:\/\/[^\s<>[\]]+)|[\\`*_{}[\]()<>#+\-.!|~]/g, (m, url) => (url ? m : `\\${m}`))
+    )
+    .filter(Boolean)
+    .join('\n\n');
+
+/** everything they sent, added under whatever is already on the page */
+function boardPage(rec: OnboardingRecord): string {
+  const when = new Intl.DateTimeFormat('en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'America/Phoenix',
+  }).format(new Date(rec.submittedAt!));
+  const word: Record<Flag, string> = { red: 'Needs access', todo: 'Not answered', amber: 'Check this', green: 'Done' };
+  const order: Flag[] = ['red', 'todo', 'amber', 'green'];
+  const b = business(rec.answers);
+  return [
+    `## Sent ${when}`,
+    '### Access',
+    ...order.flatMap((f) => {
+      const items = rec.summary.filter((i) => i.flag === f);
+      if (!items.length) return [];
+      return [
+        `**${word[f]}**`,
+        items
+          .map((i) => {
+            const note = i.note ? `. Note: ${i.note.replace(/\s+/g, ' ')}` : '';
+            return `- ${plain(`${i.section}, ${i.tool}: ${i.reason || i.answer}${note}`)}`;
+          })
+          .join('\n'),
+      ];
+    }),
+    ...(
+      [
+        ['Lead sources', b.leads],
+        ['How calls get booked', b.setting],
+        ['After booking, up to the close', b.booked],
+        ['Offers', b.offers],
+        ['What they deliver', b.fulfillment],
+      ] as const
+    ).flatMap(([h, v]) => [`### ${h}`, plain(v) || 'Left blank']),
+  ].join('\n\n');
+}
 
 /* ── input ───────────────────────────────────────────────────────────── */
 
@@ -127,7 +258,9 @@ function cleanSummary(v: unknown): Item[] {
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
   const b = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
-  if (JSON.stringify(b).length > MAX_BODY) throw new Error('Too much data');
+  if (JSON.stringify(b).length > MAX_BODY) {
+    throw new Told(413, "That's more text than this form can hold. Shorten a long answer");
+  }
   return b as Record<string, unknown>;
 }
 
@@ -336,14 +469,20 @@ async function start(req: VercelRequest, res: VercelResponse, b: Record<string, 
     return res.status(400).json({ ok: false, error: 'That email address looks wrong' });
   }
 
-  // starting sends an email to whatever address was typed, so it is
-  // rate-limited per IP to keep the form from being used to spam people
-  const ip = (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim() || 'unknown';
-  const rl = `onb:rl:${ip}`;
-  const count = await redis<number>('INCR', rl);
-  if (count === 1) await redis('EXPIRE', rl, 3600);
-  if (count > STARTS_PER_HOUR) {
-    return res.status(429).json({ ok: false, error: 'Too many new onboardings from here. Try again in an hour' });
+  // starting sends an email to whatever address was typed, so it is limited to
+  // keep the form from being used to spam people
+  const recent = await qotion<{ rows: Row[] }>('query_database', {
+    database_id: BOARD_DB,
+    limit: PER_HOUR,
+    sorts: [{ property: 'Started', direction: 'descending' }],
+  });
+  const lastHour = recent.rows.filter((x) => Date.now() - Date.parse(String(x.properties.Started)) < 3_600_000);
+  const sameEmail = lastHour.filter((x) => String(x.properties.Email).toLowerCase() === client.email.toLowerCase());
+  if (sameEmail.length >= PER_EMAIL) {
+    throw new Told(429, 'That email was already sent a link. Check your inbox and spam folder');
+  }
+  if (lastHour.length >= PER_HOUR || tooMany(`onb:${ipOf(req.headers)}`, PER_IP)) {
+    throw new Told(429, 'Too many new onboardings right now. Try again in an hour');
   }
 
   const now = new Date().toISOString();
@@ -356,9 +495,13 @@ async function start(req: VercelRequest, res: VercelResponse, b: Record<string, 
     updatedAt: now,
     sheetSyncedAt: now,
   };
-  await store(rec);
+  await create(rec);
 
   const link = linkFor(req, rec.id);
+  const board = await boardRow(rec, link).catch((err) => {
+    console.error('[onboarding] board', err);
+    return null;
+  });
   await Promise.all([
     mail(
       client.email,
@@ -375,7 +518,10 @@ async function start(req: VercelRequest, res: VercelResponse, b: Record<string, 
     mail(
       TO,
       `Onboarding started: ${fullName(client)} (${client.company})`,
-      clientBlock(client) + `<p style="font-family:sans-serif"><a href="${esc(link)}">Open their checklist</a></p>`,
+      clientBlock(client) +
+        `<p style="font-family:sans-serif"><a href="${esc(link)}">Open their checklist</a>` +
+        (board ? ` · <a href="${esc(board.url)}">Open in Qotion</a>` : '') +
+        `</p>`,
       client.email
     ),
     toSheet(rec, link, 'start'),
@@ -385,10 +531,13 @@ async function start(req: VercelRequest, res: VercelResponse, b: Record<string, 
   return res.status(200).json({ ok: true, id: rec.id });
 }
 
+const NOT_FOUND = () => new Told(404, 'This onboarding link was not found');
+
 async function save(req: VercelRequest, res: VercelResponse, b: Record<string, unknown>) {
   if (!validId(b.id)) return res.status(400).json({ ok: false, error: 'Bad link' });
-  const rec = await load(b.id);
-  if (!rec) return res.status(404).json({ ok: false, error: 'This onboarding link was not found' });
+  const saved = await load(b.id);
+  if (!saved) throw NOT_FOUND();
+  const { rec } = saved;
 
   const now = new Date().toISOString();
   rec.answers = b.answers ?? rec.answers;
@@ -400,14 +549,29 @@ async function save(req: VercelRequest, res: VercelResponse, b: Record<string, u
   const due = !rec.sheetSyncedAt || Date.now() - Date.parse(rec.sheetSyncedAt) > SHEET_EVERY_MS;
   if (due && (await toSheet(rec, linkFor(req, rec.id), 'progress'))) rec.sheetSyncedAt = now;
 
-  await store(rec);
+  // same for the Qotion row: written when what it says would change
+  const props = boardProps(rec);
+  const shown = JSON.stringify(props);
+  if (shown !== rec.shown) {
+    try {
+      const { id } = await boardRow(rec, linkFor(req, rec.id));
+      await qotion('update_page', { page_id: id, properties: props });
+      rec.shown = shown;
+    } catch (err) {
+      // their answers matter more than the row; the next save tries it again
+      console.error('[onboarding] board', err);
+    }
+  }
+
+  await store(saved);
   return res.status(200).json({ ok: true, updatedAt: now });
 }
 
 async function submit(req: VercelRequest, res: VercelResponse, b: Record<string, unknown>) {
   if (!validId(b.id)) return res.status(400).json({ ok: false, error: 'Bad link' });
-  const rec = await load(b.id);
-  if (!rec) return res.status(404).json({ ok: false, error: 'This onboarding link was not found' });
+  const saved = await load(b.id);
+  if (!saved) throw NOT_FOUND();
+  const { rec } = saved;
 
   const now = new Date().toISOString();
   const again = Boolean(rec.submittedAt);
@@ -416,9 +580,26 @@ async function submit(req: VercelRequest, res: VercelResponse, b: Record<string,
   rec.updatedAt = now;
   rec.submittedAt = now;
   rec.sheetSyncedAt = now;
-  await store(rec);
+  const props = boardProps(rec);
+  rec.shown = JSON.stringify(props);
+  await store(saved, now);
 
   const link = linkFor(req, rec.id);
+  let boardUrl = '';
+  let boardError = '';
+  try {
+    const row = await boardRow(rec, link);
+    await qotion('update_page', {
+      page_id: row.id,
+      properties: { Status: 'Sent', 'Sent on': now, ...props },
+      content: { mode: 'append', markdown: boardPage(rec) },
+    });
+    boardUrl = row.url;
+  } catch (err) {
+    boardError = err instanceof Error ? err.message : String(err);
+    console.error('[onboarding] board', boardError);
+  }
+
   const red = reds(rec);
   const c = rec.client;
   const subject =
@@ -430,7 +611,12 @@ async function submit(req: VercelRequest, res: VercelResponse, b: Record<string,
     (red.length
       ? `<strong style="color:${FLAG_COLOR.red}">${red.length} item${red.length > 1 ? 's' : ''} still need admin.</strong> `
       : `<strong style="color:${FLAG_COLOR.green}">Everything is marked admin.</strong> `) +
-    `<a href="${esc(link)}">Open their checklist</a></p>` +
+    `<a href="${esc(link)}">Open their checklist</a>` +
+    (boardUrl ? ` · <a href="${esc(boardUrl)}">Open in Qotion</a>` : '') +
+    `</p>` +
+    (boardError
+      ? `<p style="font-family:sans-serif;font-size:14px;color:${FLAG_COLOR.red}"><strong>Their Onboarding row in Qotion didn't update.</strong> Everything they sent is below. Reason: ${esc(boardError)}</p>`
+      : '') +
     summaryTable(rec.summary) +
     businessHtml(rec.answers);
 
@@ -440,8 +626,13 @@ async function submit(req: VercelRequest, res: VercelResponse, b: Record<string,
     toGhl(rec, link, 'submit'),
   ]);
 
+  // saved, but Tyler has no way of knowing: don't tell them it was sent
+  if (!mailed && boardError) throw new Told(502, "It didn't reach Tyler");
   return res.status(200).json({ ok: true, submittedAt: now, email: mailed, sheet: sheeted });
 }
+
+/** the slow case is several Qotion calls and an email all near their limits */
+export const config = { maxDuration: 60 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Cache-Control', 'no-store');
@@ -450,9 +641,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (req.method === 'GET') {
       const id = req.query.id;
       if (!validId(id)) return res.status(400).json({ ok: false, error: 'Bad link' });
-      const rec = await load(id);
-      if (!rec) return res.status(404).json({ ok: false, error: 'This onboarding link was not found' });
-      const { sheetSyncedAt: _s, summary: _m, ...pub } = rec;
+      const saved = await load(id);
+      if (!saved) throw NOT_FOUND();
+      const { sheetSyncedAt: _s, summary: _m, shown: _w, ...pub } = saved.rec;
       return res.status(200).json({ ok: true, record: pub });
     }
 
@@ -462,6 +653,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (req.method === 'POST' && b.action === 'submit') return await submit(req, res, b);
     return res.status(405).json({ ok: false, error: 'Method not allowed' });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    if (err instanceof Told) return res.status(err.status).json({ ok: false, error: err.message });
+    console.error('[onboarding]', err);
+    return res.status(503).json({ ok: false, error: "The form can't reach its storage right now" });
   }
 }
