@@ -54,5 +54,9 @@ export function tooMany(key: string, max: number): boolean {
   return recent.length > max;
 }
 
+/** how many are on the books for a key, without adding one */
+export const countOf = (key: string) =>
+  (hits.get(key) ?? []).filter((t) => Date.now() - t < 3_600_000).length;
+
 export const ipOf = (headers: Record<string, string | string[] | undefined>) =>
   String(headers['x-forwarded-for'] ?? '').split(',')[0].trim() || 'unknown';

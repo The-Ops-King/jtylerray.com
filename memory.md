@@ -203,6 +203,9 @@ Unanswered sections block sending.
   build-pages.sh copies it into public/client-onboarding. noindex and
   no-referrer headers are set in vercel.json. It is not in the sitemap.
 
+**The storage and limits here were replaced on 2026-12-31; see the last entry.
+Step 1 below no longer applies.**
+
 **Still to do by hand (nothing saves until the first one is done):**
 1. Vercel → Storage → Upstash for Redis (free) → connect to jtylerray.com.
    That sets KV_REST_API_URL / KV_REST_API_TOKEN.
@@ -339,7 +342,14 @@ Qotion rather than bring Redis back.
 - `api/_qotion.ts` is the client for it. Needs QOTION_API_TOKEN (Business
   workspace, read and write) in Vercel, Production and Preview.
 - KV_REST_API_* and UPSTASH_* are no longer read by onboarding.
-- Limits: 20 new onboardings an hour in all, 3 to one email, counted from the
-  Onboarding rows. The per-IP limit is only in each server's memory.
-- The page saves to the browser on every edit and to the server at most every
-  8 seconds, because Qotion allows 120 calls a minute.
+- Limits: 50 new onboardings an hour in all, 3 to one email, counted from the
+  Onboarding rows. The per-IP limits are only in each server's memory.
+- Every save carries the version it was built on. If another device saved in
+  between, the server answers 409 with its copy and the page merges the two
+  (`hero-lab/src/onboarding/merge.ts`), then saves again.
+- "Sent on" is written only after Tyler's email, his Qotion row or the Sheet
+  has it.
+- While someone types, the page saves to the browser on every edit and to the
+  server about every 8 seconds, because Qotion allows 120 calls a minute. A
+  save is 2 calls, or 4 when what Tyler's row says changes.
+- Links made under Redis do not work. Those records were not moved.

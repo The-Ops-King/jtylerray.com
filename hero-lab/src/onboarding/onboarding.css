@@ -152,7 +152,8 @@
   text-transform: uppercase;
   color: var(--onb-label);
 }
-.onb-save.is-offline {
+.onb-save.is-offline,
+.onb-save.is-refused {
   color: var(--onb-amber);
 }
 
