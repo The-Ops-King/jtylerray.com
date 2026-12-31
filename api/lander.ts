@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createHash } from 'node:crypto';
 import { Resend } from 'resend';
+import { ipOf, qotion, tooMany, type Row } from './_qotion.js';
 import {
   BOOKING_URL,
   ENDINGS,
@@ -31,8 +32,11 @@ import {
  *
  * Env: QOTION_API_TOKEN (Qotion, Settings, API tokens: Business workspace,
  * read_write), RESEND_API_KEY, ONBOARDING_FROM (the jtylerray.com sender),
- * NOTIFY_EMAIL, and the Redis pair for the limits. Without Redis the form
- * still works and the limits are off.
+ * NOTIFY_EMAIL.
+ *
+ * Limits: the board itself is the count, so there is no other store. Too many
+ * new quiz leads in an hour, or too many sends from one email in a day, and it
+ * stops. If Qotion is down only the per-server IP limit is left.
  *
  * Sending the same answers twice (a double tap, a retry after a dropped
  * connection) is safe without any lock here: Qotion and Resend both take a key
@@ -40,7 +44,7 @@ import {
  * "sent" when nothing was.
  */
 
-/** the slow case is Redis, three Qotion calls and an email all near their limits */
+/** the slow case is four Qotion calls and an email all near their limits */
 export const config = { maxDuration: 60 };
 
 const FROM = process.env.ONBOARDING_FROM || process.env.RESEND_FROM || 'J. Tyler Ray <onboarding@resend.dev>';
@@ -50,7 +54,6 @@ const SITE =
     ? 'https://jtylerray.com'
     : `https://${process.env.VERCEL_URL}`;
 
-const QOTION_MCP = process.env.QOTION_MCP_URL || 'https://notes.jtylerray.com/mcp';
 const LEADS_DB = '01a2c91f-aa09-72f8-85d9-d0f5b9cf339a';
 
 /** the option names on the board, spelled the way the board spells them */
@@ -63,63 +66,11 @@ const NEXT_STEP: Record<Fit, string> = {
 
 const PER_IP_HOUR = 10;
 const PER_EMAIL_DAY = 5;
+const NEW_PER_HOUR = 40;
 
-/* ── redis: abuse limits ─────────────────────────────────── */
-
-const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-
-/** null when Redis is missing or down: the limits are a guard, not a gate */
-async function redis<T>(...cmd: (string | number)[]): Promise<T | null> {
-  if (!REDIS_URL || !REDIS_TOKEN) return null;
-  try {
-    const r = await fetch(REDIS_URL, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(cmd),
-      signal: AbortSignal.timeout(2000),
-    });
-    return r.ok ? ((await r.json()) as { result: T }).result : null;
-  } catch (err) {
-    console.error('[lander] redis', err);
-    return null;
-  }
-}
-
-async function over(key: string, max: number, seconds: number): Promise<boolean> {
-  // the expiry goes on first, so a count can never be left behind for good
-  await redis('SET', key, 0, 'EX', seconds, 'NX');
-  const n = await redis<number>('INCR', key);
-  return n !== null && n > max;
-}
+class OverLimit extends Error {}
 
 /* ── qotion ────────────────────────────────────────────────────────── */
-
-async function qotion<T>(tool: string, args: unknown): Promise<T> {
-  const token = process.env.QOTION_API_TOKEN;
-  if (!token) throw new Error('QOTION_API_TOKEN is not set');
-  const r = await fetch(QOTION_MCP, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: args } }),
-    signal: AbortSignal.timeout(6000),
-  });
-  const raw = await r.text();
-  if (!r.ok) throw new Error(`Qotion answered ${r.status}: ${raw.slice(0, 200)}`);
-  const body = JSON.parse(raw) as {
-    error?: { message?: string };
-    result?: { isError?: boolean; structuredContent?: T; content?: { text?: string }[] };
-  };
-  const text = body.result?.content?.[0]?.text ?? '';
-  if (body.error || !body.result || body.result.isError) {
-    throw new Error(`Qotion refused ${tool}: ${(body.error?.message || text || 'no result').slice(0, 200)}`);
-  }
-  return body.result.structuredContent ?? (JSON.parse(text) as T);
-}
 
 type Lead = { key: string; name: string; email: string; source: string; answers: Answers; fit: Fit };
 
@@ -151,11 +102,19 @@ async function putOnBoard(l: Lead): Promise<string> {
 
   const problems = problemsOf(l.answers);
 
-  const found = await qotion<{ rows: { id: string; url: string; properties?: Record<string, unknown> }[] }>('query_database', {
-    database_id: LEADS_DB,
-    limit: 1,
-    filter: { operator: 'and', filters: [{ property: 'Email', operator: 'string_is', value: l.email }] },
-  });
+  const [found, newest] = await Promise.all([
+    qotion<{ rows: Row[] }>('query_database', {
+      database_id: LEADS_DB,
+      limit: 1,
+      filter: { operator: 'and', filters: [{ property: 'Email', operator: 'string_is', value: l.email }] },
+    }),
+    qotion<{ rows: Row[] }>('query_database', {
+      database_id: LEADS_DB,
+      limit: NEW_PER_HOUR,
+      filter: { operator: 'and', filters: [{ property: 'Source', operator: 'enum_is', value: 'Quiz' }] },
+      sorts: [{ property: 'Added', direction: 'descending' }],
+    }),
+  ]);
 
   const row = found.rows[0];
   if (row) {
@@ -164,6 +123,9 @@ async function putOnBoard(l: Lead): Promise<string> {
     const md = page.markdown ?? '';
     const last = md.slice(md.lastIndexOf('?a=') + 3);
     if (md.includes(content.split('\n')[0]) && last.startsWith(toParam(l.answers))) return row.url;
+    if (md.split(content.split('\n')[0]).length > PER_EMAIL_DAY) {
+      throw new OverLimit('That address has been sent several copies today. Check your inbox and spam folder.');
+    }
     const was = row.properties ?? {};
     const labels = QUESTIONS.find((q) => q.key === 'problems')!.options.map((o) => o.label);
     const oldProblem = String(was.Problem ?? '');
@@ -179,6 +141,11 @@ async function putOnBoard(l: Lead): Promise<string> {
       content: { mode: 'append', markdown: content },
     });
     return row.url;
+  }
+
+  const oldest = newest.rows[NEW_PER_HOUR - 1];
+  if (oldest && Date.now() - Date.parse(String(oldest.properties.Added)) < 3_600_000) {
+    throw new OverLimit("The quiz is getting more traffic than usual. Wait an hour and send it again.");
   }
 
   const made = await qotion<{ pages: { url: string }[] }>('create_pages', {
@@ -281,6 +248,8 @@ async function send(
       new Resend(process.env.RESEND_API_KEY).emails.send({ from: FROM, ...mail }, { idempotencyKey: key }),
       new Promise<never>((_, no) => setTimeout(() => no(new Error('Resend took too long')), 10000)),
     ]);
+    // the key was used in the last day with other wording: they have their copy
+    if (error?.name === 'invalid_idempotent_request') return '';
     return error ? error.message : '';
   } catch (err) {
     return String(err);
@@ -329,19 +298,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     fit: fitOf(answers),
   };
 
-  const ip = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim() || 'unknown';
-  const [ipOver, emailOver] = await Promise.all([
-    over(`lander:ip:${ip}`, PER_IP_HOUR, 3600),
-    over(`lander:email:${email}`, PER_EMAIL_DAY, 86400),
-  ]);
-  if (ipOver || emailOver) {
-    console.warn('[lander] over the limit', ipOver ? 'ip' : 'email');
-    return res.status(429).json({
-      ok: false,
-      error: ipOver
-        ? "That's a lot of tries. Wait an hour and send it again."
-        : 'That address has been sent several copies today. Check your inbox and spam folder.',
-    });
+  if (tooMany(`lander:${ipOf(req.headers)}`, PER_IP_HOUR)) {
+    console.warn('[lander] over the limit: ip');
+    return res.status(429).json({ ok: false, error: "That's a lot of tries. Wait an hour and send it again." });
   }
 
   let boardUrl = '';
@@ -349,6 +308,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     boardUrl = await putOnBoard(lead);
   } catch (err) {
+    if (err instanceof OverLimit) {
+      console.warn('[lander] over the limit:', err.message);
+      return res.status(429).json({ ok: false, error: err.message });
+    }
     boardError = err instanceof Error ? err.message : String(err);
     console.error('[lander] board', boardError);
   }
@@ -361,7 +324,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       subject: `Quiz: ${name}, ${FIT_LABEL[lead.fit].toLowerCase()}${boardError ? ' (not on your board)' : ''}`,
       html: tylerMail(lead, boardUrl, boardError),
     }),
-    send(`lander-copy-${lead.key}`, { to: email, replyTo: TO, subject: 'Your sales team results', html: resultsMail(lead) }),
+    // one copy a day of the same answers to the same address, whoever asks
+    send(`lander-copy-${createHash('sha256').update(`${email} ${toParam(answers)}`).digest('hex').slice(0, 40)}`, { to: email, replyTo: TO, subject: 'Your sales team results', html: resultsMail(lead) }),
   ]);
   if (tylerError) console.error('[lander] mail to Tyler', tylerError);
   if (copyError) console.error('[lander] mail to visitor', copyError);
