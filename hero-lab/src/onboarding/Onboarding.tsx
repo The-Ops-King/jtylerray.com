@@ -3,10 +3,8 @@ import GridBackdrop from "../components/GridBackdrop";
 import { ACCENTS, applyAccent } from "../accents";
 import { SECTIONS, TYLER, WORKSPACE, type Section, type Tool } from "./catalog";
 import {
-  BUSINESS_STEPS,
   LEAD_SOURCES,
   OFFER_FIELDS,
-  businessDone,
   statusOptions,
   businessMissing,
   newOffer,
@@ -15,6 +13,7 @@ import {
   inviteAddress,
   domainOf,
   pickedTools,
+  progressOf,
   sectionAnswer,
   sectionDone,
   summarize,
@@ -29,6 +28,7 @@ import {
   type SectionAnswer,
   type ToolAnswer,
 } from "./model";
+import { merge, same } from "./merge";
 import "../card/card.css";
 import "../apply/apply.css";
 import "./onboarding.css";
@@ -40,10 +40,11 @@ import "./onboarding.css";
  * Two screens. Without ?c= it is the start form, which creates a record and
  * sends the client their private link. With ?c=<id> it is their checklist.
  *
- * The record lives server-side (api/onboarding.ts, Upstash Redis), so the
+ * The record lives server-side (api/onboarding.ts, kept in Qotion), so the
  * client can start on a phone and finish on a laptop. A copy is kept in
  * localStorage too: a save that fails (offline, function down) is not lost,
- * and it is pushed again the next time the page loads.
+ * and it is pushed again while the page is open and the next time it loads.
+ * If another device saved in between, the two are merged (merge.ts).
  *
  * Drawn in the card's language, like /apply: card.css for structure, apply.css
  * for the lifted contrast, onboarding.css for what only this page has.
@@ -51,9 +52,21 @@ import "./onboarding.css";
 
 const ENDPOINT = "/api/onboarding";
 const LAST_KEY = "onb:last";
+/* Every edit goes to localStorage at once. The server copy follows a moment
+   after they stop typing, and no more often than SAVE_GAP: each save is two to
+   four calls to Qotion, which allows 120 a minute across everyone. */
+const SAVE_AFTER = 1000;
+const SAVE_GAP = 8000;
+const RETRY_AFTER = 15000;
+const CALL_LIMIT = 65000;
+
+/* tells this page's saves apart from another tab's or device's */
+const TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const localKey = (id: string) => `onb:${id}`;
 
-type Local = { answers: Answers; updatedAt: string; dirty: boolean };
+/* `base` is the server's copy these answers were built on, which is what lets
+   edits from two devices be put together instead of one replacing the other */
+type Local = { answers: Answers; base?: Answers; dirty: boolean };
 
 function readLocal(id: string): Local | null {
   try {
@@ -79,13 +92,38 @@ function readLast(): string | null {
   }
 }
 
+class CallError extends Error {
+  status: number;
+  /** on a 409: what the server has now */
+  record?: OnboardingRecord;
+  constructor(message: string, status: number, record?: OnboardingRecord) {
+    super(message);
+    this.status = status;
+    this.record = record;
+  }
+}
+
 async function call<T>(init: RequestInit & { query?: string }): Promise<T> {
-  const res = await fetch(ENDPOINT + (init.query ?? ""), {
-    ...init,
-    headers: { "Content-Type": "application/json" },
-  });
+  // the server gives up at 60 seconds; without a limit here, one lost request
+  // would hold up every save after it
+  const stop = new AbortController();
+  const limit = window.setTimeout(() => stop.abort(), CALL_LIMIT);
+  let res: Response;
+  try {
+    res = await fetch(ENDPOINT + (init.query ?? ""), {
+      ...init,
+      headers: { "Content-Type": "application/json" },
+      signal: stop.signal,
+    });
+  } catch {
+    throw new CallError("The connection dropped", 0);
+  } finally {
+    window.clearTimeout(limit);
+  }
   const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.ok === false) throw new Error(body.error || `Request failed (${res.status})`);
+  if (!res.ok || body.ok === false) {
+    throw new CallError(body.error || `Request failed (${res.status})`, res.status, body.record);
+  }
   return body as T;
 }
 
@@ -173,7 +211,11 @@ function Start({ onStarted }: { onStarted: (id: string) => void }) {
       });
       onStarted(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const down = err instanceof CallError && (err.status === 0 || err.status >= 500);
+      setError(
+        (err instanceof Error ? err.message : String(err)) +
+          (down ? ". Nothing was started yet. Wait a minute and press Start again" : "")
+      );
       setBusy(false);
     }
   }
@@ -268,116 +310,285 @@ function Field(props: {
 
 /* ── the checklist ──────────────────────────────────────────────────── */
 
-type Save = "saved" | "saving" | "offline";
+type Save = "saved" | "saving" | "offline" | "refused";
 
 function Checklist({ id }: { id: string }) {
   const [record, setRecord] = useState<OnboardingRecord | null>(null);
   const [answers, setAnswers] = useState<Answers>(emptyAnswers);
   const [loadError, setLoadError] = useState("");
+  /* the link is fine but the server isn't: worth another try, not a new start */
+  const [canRetry, setCanRetry] = useState(false);
+  const [tries, setTries] = useState(0);
   const [save, setSave] = useState<Save>("saved");
+  /* why the server won't take a save, when trying again can't help */
+  const [refusal, setRefusal] = useState("");
+  const [changed, setChanged] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   const latest = useRef(answers);
+  const inFlight = useRef<Promise<unknown> | null>(null);
+  const lastSave = useRef(0);
+  /* the server's copy as this page last knew it */
+  const synced = useRef({ answers: emptyAnswers(), rev: 0, n: 0 });
+  const count = useRef(0);
 
-  /* load: the server's record, unless this browser holds newer edits that
-     never reached it */
+  const keep = useCallback(() => {
+    const dirty = !same(latest.current, synced.current.answers);
+    writeLocal(id, { answers: latest.current, base: synced.current.answers, dirty });
+    return dirty;
+  }, [id]);
+
+  /** Takes in the server's copy without losing edits it hasn't had yet. True
+   *  if there is still something to save. */
+  const adopt = useCallback(
+    (rec: OnboardingRecord) => {
+      const theirs = { ...emptyAnswers(), ...rec.answers };
+      const next = merge(synced.current.answers, latest.current, theirs);
+      synced.current = { answers: theirs, rev: rec.rev, n: count.current };
+      latest.current = next;
+      setAnswers(next);
+      setRecord(rec);
+      const dirty = keep();
+      setChanged(rec.changed || (dirty && !!rec.submittedAt));
+      return dirty;
+    },
+    [keep]
+  );
+
+  /** Everything the server needs to place a save; see api/onboarding.ts. */
+  const body = useCallback(
+    (a: Answers) => {
+      const summary = summarize(a);
+      const { answered, total } = progressOf(a, summary);
+      const n = ++count.current;
+      return {
+        n,
+        json: { id, answers: a, summary, progress: `${answered} of ${total}`, base: synced.current.rev, tab: TAB, n },
+      };
+    },
+    [id]
+  );
+
+  const landed = useCallback(
+    (a: Answers, n: number, rev: number) => {
+      if (n > synced.current.n) synced.current = { answers: a, rev, n };
+      return keep();
+    },
+    [keep]
+  );
+
+  const stopTimer = () => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+  };
+
+  /** One call at a time, sends included, so an older one can't land on top of
+   *  a newer one. */
+  const queued = useCallback(async <T,>(job: () => Promise<T>): Promise<T> => {
+    while (inFlight.current) await inFlight.current.catch(() => {});
+    const p = job();
+    inFlight.current = p;
+    try {
+      return await p;
+    } finally {
+      if (inFlight.current === p) inFlight.current = null;
+    }
+  }, []);
+
+  const push = useCallback(async () => {
+    stopTimer();
+    setSave("saving");
+    await queued(async () => {
+      for (let go = 0; go < 4; go++) {
+        const a = latest.current;
+        const { n, json } = body(a);
+        lastSave.current = Date.now();
+        try {
+          const { rev } = await call<{ rev: number }>({ method: "PUT", body: JSON.stringify(json) });
+          setRefusal("");
+          if (!landed(a, n, rev)) setSave("saved");
+          // a newer edit has its own timer
+          return;
+        } catch (err) {
+          const status = err instanceof CallError ? err.status : 0;
+          if (err instanceof CallError && err.record) {
+            if (adopt(err.record)) continue;
+            setSave("saved");
+            return;
+          }
+          if (status >= 400 && status < 500 && status !== 429) {
+            setRefusal((err as Error).message);
+            setSave("refused");
+            return;
+          }
+          break;
+        }
+      }
+      setSave("offline");
+      if (timer.current === undefined) timer.current = window.setTimeout(push, RETRY_AFTER);
+    });
+  }, [adopt, body, landed, queued]);
+
+  /* load: the server's record, with anything this browser still had to send
+     merged into it */
   useEffect(() => {
     let live = true;
     call<{ record: OnboardingRecord }>({ method: "GET", query: `?id=${encodeURIComponent(id)}` })
       .then(({ record }) => {
         if (!live) return;
         const local = readLocal(id);
-        const useLocal = local?.dirty && local.updatedAt > record.updatedAt;
-        const a = { ...emptyAnswers(), ...(useLocal ? local!.answers : record.answers) };
-        setRecord(record);
-        setAnswers(a);
-        latest.current = a;
-        writeLocal(id, { answers: a, updatedAt: record.updatedAt, dirty: !!useLocal });
-        if (useLocal) push(a);
+        if (local?.dirty) {
+          synced.current = { answers: local.base ?? emptyAnswers(), rev: 0, n: 0 };
+          latest.current = local.answers;
+        }
+        if (adopt(record)) push();
       })
-      .catch((err) => live && setLoadError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (!live) return;
+        const status = err instanceof CallError ? err.status : 0;
+        setCanRetry(status === 0 || status >= 500 || status === 429);
+        setLoadError(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       live = false;
     };
-    // push is stable for a given id
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-
-  const push = useCallback(
-    async (a: Answers, keepalive = false) => {
-      setSave("saving");
-      try {
-        const { updatedAt } = await call<{ updatedAt: string }>({
-          method: "PUT",
-          body: JSON.stringify({ id, answers: a, summary: summarize(a) }),
-          // lets the save finish after the tab is closed or backgrounded
-          keepalive,
-        });
-        // a newer edit may have landed while this was in flight
-        if (latest.current === a) {
-          writeLocal(id, { answers: a, updatedAt, dirty: false });
-          setSave("saved");
-        }
-      } catch {
-        setSave("offline");
-      }
-    },
-    [id]
-  );
+  }, [id, tries, adopt, push]);
 
   const update = useCallback(
     (fn: (a: Answers) => Answers) => {
-      setAnswers((prev) => {
-        const next = fn(prev);
-        latest.current = next;
-        writeLocal(id, { answers: next, updatedAt: new Date().toISOString(), dirty: true });
-        window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => {
-          timer.current = undefined;
-          push(next);
-        }, 700);
-        return next;
-      });
+      latest.current = fn(latest.current);
+      setAnswers(latest.current);
+      keep();
+      stopTimer();
+      timer.current = window.setTimeout(
+        push,
+        Math.max(SAVE_AFTER, lastSave.current + SAVE_GAP - Date.now())
+      );
       setSave("saving");
+      setChanged(true);
     },
-    [id, push]
+    [keep, push]
   );
 
-  /* An edit typed in the last 700ms would be lost if the tab closed before
-     the debounce fired, so a pending save is sent the moment the page is
-     hidden. A save that failed offline is retried when the network returns. */
+  const submit = useCallback(async () => {
+    const pending = timer.current !== undefined;
+    stopTimer();
+    try {
+      await queued(async () => {
+        stopTimer();
+        const a = latest.current;
+        const { n, json } = body(a);
+        const { submittedAt, rev } = await call<{ submittedAt: string; rev: number }>({
+          method: "POST",
+          body: JSON.stringify({ action: "submit", ...json }),
+        });
+        const dirty = landed(a, n, rev);
+        if (!dirty) setSave("saved");
+        setChanged(dirty);
+        setRecord((r) => r && { ...r, submittedAt });
+      });
+    } catch (err) {
+      if (err instanceof CallError && err.record) {
+        if (adopt(err.record)) push();
+        throw new Error("Some answers were just changed on another device. Check them and press Send again");
+      }
+      if (keep() && (pending || timer.current === undefined)) {
+        stopTimer();
+        timer.current = window.setTimeout(push, RETRY_AFTER);
+      }
+      throw err;
+    }
+  }, [adopt, body, keep, landed, push, queued]);
+
+  /* An edit still waiting its turn would be lost to other devices if the tab
+     closed now, so it is sent the moment the page is hidden, beside whatever
+     is already going, and keepalive lets it outlive the page. Later saves wait
+     for it. Coming back, the page picks up what another device did. */
   useEffect(() => {
     const flush = () => {
       if (timer.current === undefined) return;
-      window.clearTimeout(timer.current);
-      timer.current = undefined;
-      push(latest.current, true);
+      const a = latest.current;
+      const { n, json } = body(a);
+      const sent = call<{ rev: number; late?: boolean }>({
+        method: "PUT",
+        body: JSON.stringify(json),
+        keepalive: true,
+      }).then(
+        ({ rev, late }) => {
+          if (!late) landed(a, n, rev);
+        },
+        () => {
+          /* still marked unsaved, so the normal save tries again */
+        }
+      );
+      const all = Promise.all([inFlight.current?.catch(() => {}), sent]);
+      inFlight.current = all;
+      all.finally(() => {
+        if (inFlight.current === all) inFlight.current = null;
+      });
     };
-    const onHide = () => document.visibilityState === "hidden" && flush();
-    const onOnline = () => readLocal(id)?.dirty && push(latest.current);
-    document.addEventListener("visibilitychange", onHide);
-    window.addEventListener("pagehide", flush);
+    const refresh = () => {
+      if (timer.current !== undefined || inFlight.current) return;
+      queued(async () => {
+        const { record } = await call<{ record: OnboardingRecord }>({
+          method: "GET",
+          query: `?id=${encodeURIComponent(id)}`,
+        });
+        if (record.rev !== synced.current.rev || record.submittedAt) adopt(record);
+      }).then(
+        () => {
+          if (keep()) push();
+        },
+        () => {
+          /* the next save finds out */
+        }
+      );
+    };
+    const onVisible = () => (document.visibilityState === "hidden" ? flush() : refresh());
+    const onOnline = () => {
+      if (keep()) push();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onOnline);
     return () => {
-      document.removeEventListener("visibilitychange", onHide);
-      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onOnline);
+      stopTimer();
     };
-  }, [id, push]);
+  }, [id, adopt, body, keep, landed, push, queued]);
 
   if (loadError) {
     return (
       <>
         <header className="card-head">
           <p className="mono card-eyebrow">Client onboarding</p>
-          <h1 className="card-name">That link didn't load.</h1>
+          <h1 className="card-name">
+            {canRetry ? "Your answers can't open right now." : "That link didn't load."}
+          </h1>
           <p className="apply-lede">
-            {loadError}. Check the link in your email, or text me and I'll sort it out.
+            {loadError}.{" "}
+            {canRetry
+              ? "Your link is fine. Wait a minute and try again, or text me."
+              : "Check the link in your email, or text me and I'll sort it out."}
           </p>
         </header>
+        {canRetry && (
+          <button
+            type="button"
+            className="btn btn-fill onb-resume"
+            onClick={() => {
+              setLoadError("");
+              setTries((n) => n + 1);
+            }}
+          >
+            Try again
+          </button>
+        )}
         <Contact />
-        <a className="btn btn-ghost onb-resume" href={location.pathname}>
-          Start new onboarding
-        </a>
+        {!canRetry && (
+          <a className="btn btn-ghost onb-resume" href={location.pathname}>
+            Start new onboarding
+          </a>
+        )}
       </>
     );
   }
@@ -397,7 +608,9 @@ function Checklist({ id }: { id: string }) {
       answers={answers}
       update={update}
       save={save}
-      onSubmitted={(submittedAt) => setRecord({ ...record, submittedAt })}
+      refusal={refusal}
+      changed={changed}
+      submit={submit}
     />
   );
 }
@@ -451,13 +664,17 @@ function ChecklistBody({
   answers,
   update,
   save,
-  onSubmitted,
+  refusal,
+  changed,
+  submit,
 }: {
   record: OnboardingRecord;
   answers: Answers;
   update: Update;
   save: Save;
-  onSubmitted: (submittedAt: string) => void;
+  refusal: string;
+  changed: boolean;
+  submit: () => Promise<void>;
 }) {
   const { client } = record;
   const invite = inviteAddress(answers, client);
@@ -478,9 +695,7 @@ function ChecklistBody({
       })),
     ...missing.map((m) => ({ ...m, step: 3 as StepN })),
   ];
-  const total = items.length + BUSINESS_STEPS;
-  const answered =
-    items.filter((i) => i.flag !== "todo").length - (wsPending ? 1 : 0) + businessDone(answers.business);
+  const { answered, total } = progressOf(answers, items);
 
   /* the page: from the URL if it names one, otherwise the first page that
      still needs something, so a returning client lands where they left off */
@@ -540,8 +755,17 @@ function ChecklistBody({
 
       {record.submittedAt && (
         <p className="onb-sent">
-          Sent to Tyler on {new Date(record.submittedAt).toLocaleDateString()}. You can still
-          change anything and send an update.
+          Sent to Tyler on{" "}
+          {new Date(record.submittedAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.{" "}
+          {changed
+            ? "You've changed something since. Send the update from page 3 so Tyler gets it."
+            : "You can still change anything and send an update."}
+        </p>
+      )}
+
+      {save === "refused" && (
+        <p className="form-err" role="alert">
+          Your last change isn't saved. {refusal}. Text me at {TYLER.phone} if you're stuck.
         </p>
       )}
 
@@ -593,11 +817,11 @@ function ChecklistBody({
           <AccessList items={items} />
           <Submit
             record={record}
-            answers={answers}
             items={items}
             blockers={blockers}
             onJump={goTo}
-            onSubmitted={onSubmitted}
+            changed={changed}
+            submit={submit}
           />
         </>
       )}
@@ -653,7 +877,7 @@ function NextBar({
             {answered}/{total} answered
           </span>
           <span className={`onb-save is-${save}`} aria-live="polite">
-            {save === "saved" ? "Saved" : save === "saving" ? "Saving…" : "Offline, saved here"}
+            {save === "saved" ? "Saved" : save === "saving" ? "Saving…" : save === "refused" ? "Not saved" : "Saved here only, retrying"}
           </span>
         </p>
         <button type="button" className="btn btn-fill onb-nextbar-b" onClick={action.run}>
@@ -1019,18 +1243,18 @@ function AccessList({ items }: { items: Item[] }) {
 
 function Submit({
   record,
-  answers,
   items,
   blockers,
   onJump,
-  onSubmitted,
+  changed,
+  submit,
 }: {
   record: OnboardingRecord;
-  answers: Answers;
   items: Item[];
   blockers: Blocker[];
   onJump: (b: Blocker) => void;
-  onSubmitted: (at: string) => void;
+  changed: boolean;
+  submit: () => Promise<void>;
 }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1041,20 +1265,12 @@ function Submit({
     setBusy(true);
     setError("");
     try {
-      const { submittedAt } = await call<{ submittedAt: string }>({
-        method: "POST",
-        body: JSON.stringify({
-          action: "submit",
-          id: record.id,
-          answers,
-          summary: items,
-        }),
-      });
-      setConfirm(false);
-      onSubmitted(submittedAt);
+      await submit();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      // on a failure too: the message is on the page, behind the box
+      setConfirm(false);
       setBusy(false);
     }
   }
@@ -1063,10 +1279,11 @@ function Submit({
     <section className="blk onb-send" id="blk-send" aria-label="Send">
       {record.submittedAt && (
         <div className="form-done">
-          <p className="form-done-t">Sent.</p>
+          <p className="form-done-t">{changed ? "You've made changes since you sent this." : "Sent."}</p>
           <p className="form-done-l">
-            I've got your list and I'll check each one. If something's off, I'll text you. Made
-            a change since? Send it again and I'll get the update.
+            {changed
+              ? "I have the version you sent before. Press Send the update below and I'll get the new one."
+              : "I've got your list and I'll check each one. If something's off, I'll text you. If you change anything, send it again and I'll get the update."}
           </p>
         </div>
       )}
@@ -1091,7 +1308,7 @@ function Submit({
 
       {error && (
         <p className="form-err" role="alert">
-          {error}. Your answers are saved. Try again, or text me.
+          Not sent. {error}. Your answers are still here. Wait a minute and press Send again, or text me.
         </p>
       )}
 

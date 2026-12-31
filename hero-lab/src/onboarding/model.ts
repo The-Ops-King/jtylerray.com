@@ -142,6 +142,10 @@ export type OnboardingRecord = {
   createdAt: string;
   updatedAt: string;
   submittedAt?: string;
+  /** goes up by one on every save, so a page can tell its copy is old */
+  rev: number;
+  /** edited since it was last sent to Tyler */
+  changed: boolean;
 };
 
 export const emptyAnswers = (): Answers => ({
@@ -306,4 +310,13 @@ export function sectionDone(section: Section, a: Answers): boolean {
   const tools = pickedTools(section, sa);
   if (sa.picked.includes(`${section.id}:other`) && !(sa.otherName ?? "").trim()) return false;
   return tools.length > 0 && tools.every((t) => toolFlag(t, sa.tools[t.id]).flag !== "todo");
+}
+
+/** how far along, across all three pages: the bar and Tyler's row both use it */
+export function progressOf(a: Answers, items = summarize(a)): { answered: number; total: number } {
+  const wsPending = a.workspace.status !== "done" ? 1 : 0;
+  return {
+    answered: items.filter((i) => i.flag !== "todo").length - wsPending + businessDone(a.business),
+    total: items.length + BUSINESS_STEPS,
+  };
 }

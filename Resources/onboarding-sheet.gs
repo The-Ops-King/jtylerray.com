@@ -2,7 +2,7 @@
  * jtylerray.com/client-onboarding → one row per client in the bound Google
  * Sheet, updated in place by onboarding id.
  *
- * The record itself lives in Upstash Redis (api/onboarding.ts). This sheet is
+ * The record itself lives in Qotion (api/onboarding.ts). This sheet is
  * the at-a-glance view: who started, how far they are, what is still red. It
  * is written on start, on submit, and at most every five minutes while the
  * client works.
